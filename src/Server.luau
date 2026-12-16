@@ -493,11 +493,13 @@ Net.getInitialReplicas.on(function(Player: Player)
 	))
 end)
 
-Net.fireServerEvent.on(function(Player, Packet)
-	local _Replica = Replicas[Packet.Id]
+Net.fireServerEvent.on(function(Player, Data)
+	local _Replica = Replicas[Data.Id]
 
 	if _Replica then
-		_Replica.__Fired:Fire(Player, unpack(Packet.Args or {}))
+		local Args = Data.Args or {}
+		local Buffer = Dynamic.deserialize(nil, nil, Args)
+		_Replica.__Fired:Fire(Player, unpack(Buffer))
 	end
 end)
 

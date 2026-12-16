@@ -1,0 +1,9 @@
+[package]
+name = "darkestdev/voidsentry"
+version = "0.1.0"
+registry = "https://github.com/UpliftGames/wally-index"
+realm = "shared"
+authors = ["IAMNOTULTRA3", "darkestdev"]
+description = "Fork of elentium/voidsentry 0.0.7: dynamic serializer keeps large whole numbers and non-integers exact"
+exclude = ["roblox-direct", "docs", "tests"]
+license = "Apache-2.0"

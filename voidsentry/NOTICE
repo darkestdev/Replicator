@@ -1,0 +1,6 @@
+This package is a modified copy of VoidSentry 0.0.7 (https://github.com/elentium/VoidSentry,
+published to Wally as elentium/voidsentry), Copyright 2026 IAMNOTULTRA3, licensed under the
+Apache License 2.0 (see LICENSE).
+
+Changes made in darkestdev/voidsentry:
+- Dynamic serialization no longer rounds numbers. See CHANGELOG.md, 0.1.0.
