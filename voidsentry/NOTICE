@@ -4,3 +4,4 @@ Apache License 2.0 (see LICENSE).
 
 Changes made in darkestdev/voidsentry:
 - Dynamic serialization no longer rounds numbers. See CHANGELOG.md, 0.1.0.
+- The dynamic serializer is rewritten and `VoidSentry.Wire` is added. See CHANGELOG.md, 0.2.0.

@@ -10,9 +10,9 @@ local readu8 = buffer.readu8
 return {
 	name = "color3",
 	write = @native function(value: Color3): ()
-		writeu8(bit32.band(value.R * 255, 0xFF))
-		writeu8(bit32.band(value.G * 255, 0xFF))
-		writeu8(bit32.band(value.B * 255, 0xFF))
+		writeu8(math.round(math.clamp(value.R, 0, 1) * 255))
+		writeu8(math.round(math.clamp(value.G, 0, 1) * 255))
+		writeu8(math.round(math.clamp(value.B, 0, 1) * 255))
 	end,
 	read = @native function(b: buffer, cursor: number): (Color3, number)
 		return color3_new(

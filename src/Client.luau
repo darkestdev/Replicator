@@ -1,39 +1,45 @@
 --!strict
-local Sift = require(script.Parent.Parent.Sift) :: any
-local VoidSentry = require(script.Parent.Parent.VoidSentry) :: any
-
-local Dynamic = VoidSentry.Dynamic
-
 local Logger = require(script.Parent.Logger)
-local Net = require(script.Parent.Net.Client)
+local Net = require(script.Parent.Net)
 local Types = require(script.Parent.Types)
-local Serializer = require(script.Parent.Serializer)
-
-local Dictionary = Sift.Dictionary
-local CopyDeep = Dictionary.copyDeep
-
-local Replicas = {}
-local Replicators = {}
-
-local function FindReplicaById(Id: string?): Types.ClientReplica?
-	return Replicas[Id]
-end
-
 local Replica = require(script.Parent.Replica)
+
+-- The replicas of one name in the order they came, and who wants to hear of new ones.
+type Shelf = { Replicas: { any }, Listeners: { (any) -> () } }
+
+local Replicas: { [number]: any } = {}
+local Shelves: { [string]: Shelf } = {}
+
+local Wire: any
 
 local ClientReplica = {}
 ClientReplica.__index = ClientReplica
 setmetatable(ClientReplica, { __index = Replica })
 
-function ClientReplica:GetChildren()
-	if self.__IsParent then
-		return Dictionary.filter(Replicas, function(_, _Replica)
-			return _Replica.__Parent == self
-		end)
-	else
-		Logger("Warn", "Replica is not a parent.")
-		return {}
+export type ClientReplica = Replica.Replica & typeof(setmetatable({} :: Types.ClientReplica, ClientReplica))
+
+local function ShelfOf(Name: string): Shelf
+	local Shelf = Shelves[Name]
+	if not Shelf then
+		Shelf = { Replicas = {}, Listeners = {} }
+		Shelves[Name] = Shelf
 	end
+	return Shelf
+end
+
+-- Returns all children of the replica, by their Id.
+function ClientReplica:GetChildren()
+	local Children = {}
+	if not self.__IsParent then
+		Logger("Warn", "Replica is not a parent.")
+		return Children
+	end
+	for _, Other in Replicas do
+		if Other.Parent == self then
+			Children[Other.Id] = Other
+		end
+	end
+	return Children
 end
 
 --[=[
@@ -50,218 +56,110 @@ function ClientReplica:OnClientEvent(Callback: (...any) -> nil): { Disconnect: (
 end
 
 function ClientReplica:Fire(...)
-	local Args = { ... }
-
-	Net.fireServerEvent.fire({
-		Id = self.Id,
-		Args = Dynamic.serialize(nil, nil, Args),
-	})
+	Wire.Send(nil, Net.FIRE, self.__Number, Net.pack(...))
 end
 
 function ClientReplica:Destroy()
-	Replicas[self.Id] = nil
-	self.Destroying:Fire()
-	task.defer(self.__Cleaner.Destroy, self.__Cleaner)
-	table.clear(self)
-end
-
-export type ClientReplica = Replica.Replica & typeof(setmetatable({} :: Types.ClientReplica, ClientReplica))
-
-local function NewReplica(Config: Types.ClientConfig): ClientReplica
-	if Config.WriteLib and not Config.WriteLib:IsA("ModuleScript") then
-		return Logger("Warn", "WriteLib must be a ModuleScript.")
-	end
-
-	local Parent
-
-	if Config.Parent then
-		repeat
-			Parent = FindReplicaById(Config.Parent)
-			task.wait()
-		until Parent
-	end
-
-	local self = setmetatable(Replica.new(Config), ClientReplica) :: ClientReplica
-
-	Replicas[Config.Id] = self
-
-	return self
-end
-
-local Replicator = {}
-Replicator.__index = Replicator
-
-function Replicator:AddListener(Callback)
-	table.insert(self.__Listeners, Callback)
-
-	for _, _Replica in pairs(self.__Replicas) do
-		task.spawn(Callback, FindReplicaById(_Replica))
-	end
-
-	return function()
-		for I = #self.__Listeners, 1, -1 do
-			if self.__Listeners[I] == Callback then
-				table.remove(self.__Listeners, I)
-			end
+	self:finish(function()
+		Replicas[self.__Number] = nil
+		local List = ShelfOf(self.Name).Replicas
+		local Index = table.find(List, self)
+		if Index then
+			table.remove(List, Index)
 		end
-		table.sort(self.__Listeners)
-	end
+	end)
 end
 
-function Replicator:AddReplica(_Replica)
-	if table.find(self.__Replicas, _Replica.Id) then
-		return
-	elseif _Replica.Name ~= self.Name then
-		Logger("Warn", "Replica name does not match replicator name.")
-		return
-	end
-
-	table.insert(self.__Replicas, _Replica.Id)
-
-	for _, Listener in self.__Listeners do
-		task.spawn(Listener, _Replica)
-	end
-end
-
-local function NewReplicator(Name: string, IsParent: boolean?)
-	if Replicators[Name] then
-		return Replicators[Name]
-	end
-
-	local self = setmetatable({
-		Name = Name,
-		IsParent = IsParent,
-		__Replicas = {},
-		__Listeners = {},
-	}, Replicator)
-
-	Replicators[Name] = self
-
-	return self
-end
-
-Net.createReplica.on(function(_Replica)
-	local Data = Dynamic.deserialize(nil, nil, _Replica.Data)
-
-	if Data then
-		_Replica.Data = Data
-	end
-
-	local _Replicator = NewReplicator(_Replica.Name, _Replica.IsParent)
-
-	if not Replicas[_Replica.Id] then
-		task.spawn(_Replicator.AddReplica, _Replicator, NewReplica(_Replica :: any))
-	else
+local function Create(
+	Number: number,
+	WriteLib: Instance?,
+	Name: string,
+	Tags: any,
+	Data: any,
+	Parent: number?,
+	IsParent: boolean?
+)
+	if Replicas[Number] then
 		Logger("Warn", "Replica already exists")
-	end
-end)
-
-Net.destroyReplica.on(function(Id)
-	local _Replica = FindReplicaById(Id)
-
-	if _Replica then
-		local Name = _Replica.Name
-		local _Replicator = Replicators[Name]
-
-		if _Replicator then
-			table.remove(_Replicator.__Replicas, table.find(_Replicator.__Replicas, Id))
-		end
-
-		_Replica:Destroy()
-	end
-end)
-
-Net.fireClientEvent.on(function(Data)
-	local _Replica = Replicas[Data.Id]
-
-	if _Replica then
-		local Args = Data.Args or {}
-		local Buffer = Dynamic.deserialize(nil, nil, Args)
-		_Replica.__Fired:Fire(unpack(Buffer))
-	end
-end)
-
-Net.replicaWrite.on(function(Data)
-	local _Replica = Replicas[Data.Id]
-
-	if _Replica then
-		local Args = Data.Args or {}
-		local Buffer = Dynamic.deserialize(nil, nil, Args)
-		_Replica.__Write:Fire(Data.Method, unpack(Buffer))
-	end
-end)
-
-Net.changeParent.on(function(Info)
-	local _Replica = Replicas[Info.Id]
-
-	if _Replica then
-		local _Parent = FindReplicaById(Info.Parent)
-		_Replica.Parent = _Parent
-	end
-end)
-
-Net.updateReplica.on(function(Packet: {Id: string, Change: Types.ChangePacket})
-	local Id = Packet.Id
-	
-	local _Replica = Replicas[Id]
-	
-	if not _Replica then
 		return
 	end
-	
-	local Data = _Replica.Data
-	
+	local self = setmetatable(
+		Replica.new({ Name = Name, Tags = Tags, Data = Data, IsParent = IsParent }, Number) :: any,
+		ClientReplica
+	)
+	self.WriteLib = WriteLib
+	self.Parent = if Parent then Replicas[Parent] else nil
+	Replicas[Number] = self
+
+	local Shelf = ShelfOf(Name)
+	table.insert(Shelf.Replicas, self)
+	for _, Listener in table.clone(Shelf.Listeners) do
+		task.spawn(Listener, self)
+	end
+end
+
+-- Applies a change to the data. Whoever listens gets the old data too: the tables on the way to what has changed are
+-- copies, all others are those that are still in use.
+local function Change(self: any, Kind: number, Value: any, ...: any)
+	local Data = self.Data
 	if not Data then
 		return
 	end
+	local Path = { ... }
+	local Old: any = if self:heard() then table.clone(Data) else nil
 
-	local _Packet = Packet.Change
-	local OldData = CopyDeep(Data)
-	local _Path = Serializer.ConvertToPath(_Packet.Path)
-
-	local _Data = Data
-
-	for I = 1, #_Path - 1 do
-		local Key = _Path[I]
-		_Data = _Data[Key]
-	end
-
-	local Value = if _Packet.Value then Dynamic.deserialize(nil, nil, _Packet.Value) else nil
-
-	if _Packet.Action == "Set" then
-		_Data[_Path[#_Path]] = Value
-	elseif _Packet.Action == "Remove" then
-		table.remove(_Data, _Path[#_Path])
-	elseif _Packet.Action == "Insert" then
-		table.insert(_Data, Value)
-	end
-
-	_Replica.__Change:Fire(_Path, Data, OldData)
-end)
-
-task.defer(function()
-	local _Replicas = Net.getInitialReplicas.invoke()
-
-	table.sort(_Replicas, function(A: { [any]: any }, B: { [any]: any })
-		return A.IsParent and not B.IsParent
-	end)
-
-	for _, _Replica in _Replicas do
-		local _Replicator = Replicators[_Replica.Name]
-
-		if not _Replicator then
-			_Replicator = NewReplicator(_Replica.Name, _Replica.IsParent)
+	local Container, OldContainer = Data, Old
+	for I = 1, #Path - 1 do
+		local Key = Path[I]
+		Container = Container[Key]
+		if type(Container) ~= "table" then
+			return
 		end
-
-		if not Replicas[_Replica.Id] then
-			if _Replica.Data then
-				_Replica.Data = Dynamic.deserialize(nil, nil, _Replica.Data)
-			end
-
-			task.spawn(_Replicator.AddReplica, _Replicator, NewReplica(_Replica :: any))
+		if OldContainer then
+			OldContainer[Key] = table.clone(Container)
+			OldContainer = OldContainer[Key]
 		end
 	end
-end)
+
+	local Last = Path[#Path]
+	if Kind == Net.SET then
+		Container[Last] = Value
+	elseif Kind == Net.INSERT then
+		table.insert(Container, Last, Value)
+	else
+		table.remove(Container, Last)
+	end
+
+	if Old then
+		self.__Change:Fire(Path, Data, Old)
+	end
+end
+
+-- Every message has a thread of its own, but they are read one after the other: nothing here may wait before it is done.
+Wire = Net.open(
+	function(_: any, Kind: number, Number: number, Content: buffer, From: number, To: number, WriteLib: Instance?)
+		if Kind == Net.CREATE then
+			Create(Number, WriteLib, Net.unpack(Content, From, To))
+			return
+		end
+		local self = Replicas[Number]
+		if not self then
+			return
+		elseif Kind == Net.SET or Kind == Net.INSERT or Kind == Net.REMOVE then
+			Change(self, Kind, Net.unpack(Content, From, To))
+		elseif Kind == Net.WRITE then
+			self.__Write:Fire(Net.unpack(Content, From, To))
+		elseif Kind == Net.FIRE then
+			self.__Fired:Fire(Net.unpack(Content, From, To))
+		elseif Kind == Net.PARENT then
+			self.Parent = Replicas[Net.unpack(Content, From, To)]
+		elseif Kind == Net.DESTROY then
+			self:Destroy()
+		end
+	end
+)
+Wire.Open()
+Wire.Send(nil, Net.HELLO, 0)
 
 --[=[
     @function ListenToNewReplica
@@ -274,29 +172,22 @@ end)
     Listens to new replicas being created, and fires the callback with the new replica.
     returns a function that when called, disconnects the listener.
 ]=]
-return table.freeze({
-	ListenToNewReplica = function(Name: string, Callback: (...any) -> nil)
-		local Listener
+local function ListenToNewReplica(Name: string, Callback: (...any) -> nil): () -> ()
+	local Shelf = ShelfOf(Name)
+	table.insert(Shelf.Listeners, Callback)
 
-		local Disconnector = function()
-			if Listener then
-				Listener()
-			end
+	for _, Known in table.clone(Shelf.Replicas) do
+		task.spawn(Callback, Known)
+	end
+
+	return function()
+		local Index = table.find(Shelf.Listeners, Callback)
+		if Index then
+			table.remove(Shelf.Listeners, Index)
 		end
+	end
+end
 
-		task.spawn(function()
-			local _Replicator = Replicators[Name]
-
-			if not _Replicator then
-				repeat
-					_Replicator = Replicators[Name]
-					task.wait()
-				until _Replicator
-			end
-
-			Listener = (_Replicator :: any):AddListener(Callback)
-		end)
-
-		return Disconnector
-	end,
+return table.freeze({
+	ListenToNewReplica = ListenToNewReplica,
 })

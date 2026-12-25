@@ -54,6 +54,10 @@ local TypeSigns = {
 	UINT32 = 26,
 	-- double (8 bytes), numbers a float32 would round (added in the darkestdev fork)
 	FLOAT64 = 27,
+	-- small whole numbers from 0 to 255 (1 byte) (added in the darkestdev fork)
+	UINT8 = 28,
+	-- buffer (4 + len bytes) (added in the darkestdev fork)
+	BUFFER = 29,
 }
 
 -- create reverse mapping (number -> name) for deserialization

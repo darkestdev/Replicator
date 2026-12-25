@@ -1,3 +1,15 @@
+### 0.2.0:
+- The dynamic serializer (`Dynamic` and `Any`) is rewritten. It packs and reads values directly, without a node for each
+  of them: about 4 to 14 times faster in both directions, and nothing is created except what is read.
+- Whole numbers from 0 to 255 take 2 bytes (new type sign 28) instead of 3, strings up to 255 bytes one byte less.
+- Buffers can be sent as values (new type sign 29).
+- Fixed: a table with a list part and names lost the names. All keys arrive now.
+- Fixed: colours lost up to one step of 255 in each channel.
+- Fixed: a damaged message could make the receiver reserve room for tables it did not hold.
+- Added `VoidSentry.Wire`: sends the messages of a frame together, reliable or quick. Struktura and Replicator use it.
+- Type signs 1 to 27 are unchanged, so old payloads still read. A payload written by 0.2.0 cannot be read by older
+  versions, so the server and client of a game must run the same version.
+
 ### 0.1.0 (darkestdev fork of elentium/voidsentry 0.0.7):
 - Fixed: the dynamic serializer (`Dynamic`, `Any`, and so the arguments Replicator and Struktura send) packed every
   whole number above 2^31 - 1 and every non-integer as a 32-bit float, which rounds them. A UserId such as

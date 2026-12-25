@@ -1,44 +1,106 @@
 --!strict
 local Players = game:GetService("Players")
 
-local Sift = require(script.Parent.Parent.Sift) :: any
-local Signal = require(script.Parent.Parent.Signal) :: any
-local VoidSentry = require(script.Parent.Parent.VoidSentry) :: any
-
-local Dynamic = VoidSentry.Dynamic
-
-local Net = require(script.Parent.Net.Server)
+local Net = require(script.Parent.Net)
 local Types = require(script.Parent.Types)
 local Logger = require(script.Parent.Logger)
 local Parser = require(script.Parent.Parser)
-
-local Dictionary = Sift.Dictionary
-
-local Replicas: { [string]: ServerReplica } = {}
-
 local Replica = require(script.Parent.Replica)
-local Serializer = require(script.Parent.Serializer)
+local Tables = require(script.Parent.Tables)
+local CreateReplicatedTable = require(script.Parent.ReplicatedTable)
+
+local Replicas: { [number]: ServerReplica } = {}
+local Newest = 0 -- number of the last replica
+
+-- Players whose game has said that it listens. Whoever is not in here yet gets everything as it is when it does.
+local Ready: { [Player]: true } = {}
+
+local Wire: any
 
 local ServerReplica = {}
 ServerReplica.__index = ServerReplica
 setmetatable(ServerReplica, { __index = Replica })
 
-local function CreateReplica(player, replica)
-	local Buffer = nil
+export type ServerReplica = Replica.Replica & typeof(setmetatable({} :: Types.ServerReplica, ServerReplica))
 
-	if replica.Data then
-		Buffer = Dynamic.serialize(nil, nil, replica.Data:Get())
+-- The players a replica is meant for. To = nil is nobody.
+local function Audience(To: any): { Player }
+	if To == "All" then
+		return Players:GetPlayers()
+	elseif typeof(To) == "Instance" then
+		return { To }
 	end
+	return To or {}
+end
 
-	Net.createReplica.fire(player, {
-		Id = replica.Id,
-		Name = replica.Name,
-		Tags = replica.Tags,
-		Data = Buffer,
-		Parent = if replica.__Parent then replica.__Parent.Id else nil,
-		IsParent = replica.__IsParent,
-		WriteLib = replica.WriteLib,
-	})
+local function Sees(self: any, Player: Player): boolean
+	local To = self.To
+	return To == "All" or To == Player or (type(To) == "table" and table.find(To, Player) ~= nil)
+end
+
+local function Tell(self: any, Kind: number, Content: buffer?, Instance: Instance?)
+	for _, Player in Audience(self.To) do
+		if Ready[Player] then
+			Wire.Send(Player, Kind, self.__Number, Content, Instance)
+		end
+	end
+end
+
+local function Introduction(self: any): buffer
+	local Data, Parent = self.Data, self.__Parent
+	return Net.pack(
+		self.Name,
+		self.Tags,
+		if Data then Data.__table else nil,
+		if Parent then Parent.__Number else nil,
+		self.__IsParent
+	)
+end
+
+local function Introduce(self: any, To: { Player })
+	local Content: buffer?
+	for _, Player in To do
+		if Ready[Player] then
+			Content = Content or Introduction(self)
+			Wire.Send(Player, Net.CREATE, self.__Number, Content, self.WriteLib)
+		end
+	end
+end
+
+local function ChildrenOf(self: any): { [string]: any }
+	local Children = {}
+	if self.__IsParent then
+		for _, Other in Replicas do
+			if Other.__Parent == self then
+				Children[Other.Id] = Other
+			end
+		end
+	end
+	return Children
+end
+
+-- Shows a replica and everything below it to other players: new ones are told of it, the others lose it.
+local function Retarget(self: any, To: any)
+	local Before = Audience(self.To)
+	self.To = To
+	local After = Audience(To)
+
+	for _, Player in Before do
+		if Ready[Player] and not table.find(After, Player) then
+			Wire.Send(Player, Net.DESTROY, self.__Number)
+		end
+	end
+	local Added = {}
+	for _, Player in After do
+		if not table.find(Before, Player) then
+			table.insert(Added, Player)
+		end
+	end
+	Introduce(self, Added)
+
+	for _, Child in ChildrenOf(self) do
+		Retarget(Child, To)
+	end
 end
 
 --[=[
@@ -52,14 +114,11 @@ end
     Uses the WriteLib to write data changes, and then replicates the write call to the client along with any information needed to replicate the call.
 ]=]
 function ServerReplica:Write(Method: string, ...: any)
-	if self.__WriteLib and self.__WriteLib[Method] then
-		local Return = { self.__WriteLib[Method](self, ...) }
-
-		local Buffer = Dynamic.serialize(nil, nil, { ... })
-		local Packet = { Method = Method, Args = Buffer }
-
-		self.__Fire(Net.replicaWrite, Packet)
-		return unpack(Return)
+	local Lib = self.__WriteLib
+	if Lib and Lib[Method] then
+		local Return = table.pack(Lib[Method](self, ...))
+		Tell(self, Net.WRITE, Net.pack(Method, ...))
+		return table.unpack(Return, 1, Return.n)
 	end
 end
 
@@ -78,12 +137,8 @@ function ServerReplica:SetValue(path: Types.ValidPath, value: any)
 	local ParsedPath = Parser(path)
 	local Pointer = self.Data
 
-	for Index, Key in ParsedPath do
-		if Index == #ParsedPath then
-			break
-		end
-
-		Pointer = Pointer[Key]
+	for Index = 1, #ParsedPath - 1 do
+		Pointer = Pointer[ParsedPath[Index]]
 		if not Pointer then
 			return
 		end
@@ -100,14 +155,10 @@ end
 	Returns all children of the replica, if the replica is not a parent it will return an empty table.
 ]=]
 function ServerReplica:GetChildren()
-	if self.__IsParent then
-		return Dictionary.filter(Replicas, function(_Replica)
-			return _Replica.__Parent == self
-		end)
-	else
+	if not self.__IsParent then
 		Logger("Warn", "Replica is not a parent.")
-		return {}
 	end
+	return ChildrenOf(self)
 end
 
 --[=[
@@ -132,9 +183,7 @@ end
 	Sends a request to the client, sending the arguments to the client.
 ]=]
 function ServerReplica:Fire(...)
-	local Args = { ... }
-	local Buffer = Dynamic.serialize(nil, nil, Args)
-	self.__Fire(Net.fireClientEvent, { Args = Buffer })
+	Tell(self, Net.FIRE, Net.pack(...))
 end
 
 --[=[
@@ -145,6 +194,7 @@ end
 	@return nil
 
 	Sets the parent of the replica, and then replicates the change to the client.
+	From then on the replica is seen by those who see the parent.
 ]=]
 function ServerReplica:SetParent(Parent: Types.ServerReplica)
 	if not Parent.__IsParent then
@@ -152,21 +202,10 @@ function ServerReplica:SetParent(Parent: Types.ServerReplica)
 		return
 	end
 
-	if not Parent.__Ready then
-		repeat
-			task.wait()
-		until Parent.__Ready
-	end
-
+	Replicas[self.__Number] = self -- it is not there if its last parent was destroyed
 	self.__Parent = Parent
-	local Previous: any = self.To
-	self.To = Parent.To
-
-	self.__ReplicateToChanged:Fire(Previous, self.To)
-
-	self.__Fire(Net.changeParent, {
-		Parent = Parent.Id,
-	})
+	Retarget(self, Parent.To)
+	Tell(self, Net.PARENT, Net.pack(Parent.__Number))
 end
 
 --[=[
@@ -181,33 +220,15 @@ end
 	-- Credit to @Fuse for implementation of this function.
 ]=]
 function ServerReplica:ReplicateFor(player: Player)
-	-- Ensure player can be replicated to
 	if self.To == "All" then
 		return warn(`Attempt to update replication when To="All".\n{debug.traceback()}`)
 	end
-
-	if type(self.To) == "table" and table.find(self.To, player) then
+	if Sees(self, player) then
 		return
 	end
-
-	-- Replicate to player
-	local Previous = self.To
-
-	if typeof(self.To) == "Instance" then
-		self.To = { self.To }
-	end
-
-	table.insert(self.To, player)
-	self.__ReplicateToChanged:Fire(Previous, self.To)
-
-	-- Replicate main replica to player
-	CreateReplica(player, self)
-
-	if self.__IsParent then
-		for _, ChildReplica in self:GetChildren() do
-			ChildReplica.__ReplicateToChanged:Fire(Previous, self.To)
-		end
-	end
+	local To = table.clone(Audience(self.To))
+	table.insert(To, player)
+	Retarget(self, To)
 end
 
 --[=[
@@ -221,23 +242,16 @@ end
     This should only ever be intentionally called from the Server.
 ]=]
 function ServerReplica:Destroy()
-	if self.Destroying then
-		self.Destroying:Fire()
-
-		Replicas[self.Id] = nil
-
-		Net.destroyReplica.fireAll(self.Id)
-
-		if self.__IsParent then
-			for _, ChildReplica in self:GetChildren() do
-				ChildReplica.To = self.To
-				Net.destroyReplica.fireAll(ChildReplica.Id)
-			end
+	self:finish(function()
+		Tell(self, Net.DESTROY)
+		Replicas[self.__Number] = nil
+		-- those below it are gone for the players too, until they get another parent
+		for _, Child in ChildrenOf(self) do
+			Retarget(Child, {})
+			Child.__Parent = nil
+			Replicas[Child.__Number] = nil
 		end
-
-		task.defer(self.__Cleaner.Destroy, self.__Cleaner)
-		table.clear(self)
-	end
+	end)
 end
 
 --[=[
@@ -254,23 +268,11 @@ function ServerReplica:DestroyFor(Player: Player)
 	if self.To == "All" then
 		return warn(`Attempt to destroy replication for {Player} when To="All".\n{debug.traceback()}`)
 	end
-
-	if typeof(self.To) == "Instance" then
-		self.To = nil
-	elseif typeof(self.To) == "table" then
-		local index = table.find(self.To, Player)
-		if index then
-			table.remove(self.To, index)
-		end
-	end
-
-	Net.destroyReplica.fire(Player, self.Id)
-
-	if self.__IsParent then
-		for _, ChildReplica in self:GetChildren() do
-			ChildReplica.To = self.To
-			Net.destroyReplica.fire(Player, ChildReplica.Id)
-		end
+	local To = table.clone(Audience(self.To))
+	local Index = table.find(To, Player)
+	if Index then
+		table.remove(To, Index)
+		Retarget(self, To)
 	end
 end
 
@@ -366,149 +368,21 @@ end
     Returns a deep copy of the table.
 ]=]
 
-local CreateReplicatedTable = require(script.Parent.ReplicatedTable)
+local KINDS = { Set = Net.SET, Insert = Net.INSERT, Remove = Net.REMOVE }
 
-export type ServerReplica = Replica.Replica & typeof(setmetatable({} :: Types.ServerReplica, ServerReplica))
-
---local Changes: Types.Packet = {} :: Types.Packet
-
-local function NewReplica(Config: Types.ServerConfig): ServerReplica
-	local Parent: Types.ServerReplica? = Config.Parent :: Types.ServerReplica?
-
-	if Parent and Parent.To then
-		Config.To = Parent.To
-	elseif not Config.To then
-		Config.To = "All"
-	end
-
-	local self = setmetatable(Replica.new(Config), ServerReplica) :: ServerReplica
-
-	self.__ReplicateToChanged = Signal.new()
-
-	self.__ReplicateToChanged:Connect(function(Previous, New)
-		if Previous == "All" then
-			Previous = game.Players:GetPlayers()
-		elseif typeof(Previous) == "Instance" then
-			Previous = { Previous }
-		end
-
-		if New == "All" then
-			New = game.Players:GetPlayers()
-		elseif typeof(New) == "Instance" then
-			New = { New }
-		end
-
-		for _, Player in Previous do
-			if not table.find(New, Player) then
-				self:DestroyFor(Player)
+local function Replicate(self: any, Data: { [any]: any }): any
+	return CreateReplicatedTable(Data, {
+		Before = function()
+			return if self:heard() then Tables.copyDeep(Data) else nil
+		end,
+		Changed = function(Path, Value, Action, Old)
+			Tell(self, KINDS[Action], Net.pack(Value, table.unpack(Path)))
+			if Old then
+				self.__Change:Fire(Path, Tables.copyDeep(Data), Old)
 			end
-		end
-
-		for _, Player in New do
-			if not table.find(Previous, Player) then
-				CreateReplica(Player, self :: { [string | number]: any })
-			end
-		end
-	end)
-
-	self.__Fire = function(Event, Packet)
-		Packet.Id = self.Id
-
-		if Config.To == "All" or not Config.To then
-			Event.fireAll(Packet)
-		elseif typeof(Config.To) == "table" then
-			Event.fireList(Config.To, Packet)
-		else
-			Event.fire(Config.To, Packet)
-		end
-	end
-
-	if Config.Data then
-		self.Data = self:AddCleanupMethod(CreateReplicatedTable(Config.Data, nil, function(Packet, Value, Action)
-			self.__Change:Fire(Serializer.ConvertToPath(Packet), self.Data:Get(), self.Data.__oldtable)
-
-			local Buffer = Dynamic.serialize(nil, nil, Value)
-
-			self.__Fire(Net.updateReplica, {
-				Change = {
-					Path = Packet,
-					Value = Buffer,
-					Action = Action,
-				},
-			})
-		end), "Destroy")
-	end
-
-	if
-		Config.WriteLib
-		and Config.WriteLib:IsA("ModuleScript")
-		and Config.WriteLib:IsDescendantOf(game.ReplicatedStorage)
-	then
-		self.WriteLib = Config.WriteLib
-		self.__WriteLib = require(self.WriteLib) :: { [string]: (self: ServerReplica, ...any) -> unknown }
-	elseif Config.WriteLib then
-		Logger("Error", "WriteLib must be a ModuleScript and a descendant of ReplicatedStorage.")
-	end
-
-	self.__Fire(Net.createReplica, {
-		Name = self.Name,
-		Tags = self.Tags,
-		Data = self.Data and Dynamic.serialize(nil, nil, self.Data:Get()),
-		Parent = Config.Parent and Config.Parent.Id,
-		WriteLib = self.WriteLib,
+		end,
 	})
-
-	self.__Ready = true
-	Replicas[self.Id] = self
-
-	return self
 end
-
-local AlreadyInitialized = {}
-
-Net.getInitialReplicas.on(function(Player: Player)
-	if AlreadyInitialized[Player.Name] then
-		return {}
-	end
-	
-	AlreadyInitialized[Player.Name] = true
-
-	return Dictionary.values(Dictionary.map(
-		Dictionary.filter(Replicas, function(_Replica)
-			return _Replica.To == "All"
-				or (typeof(_Replica.To) == "table" and table.find(_Replica.To, Player))
-				or (_Replica.To :: Player) == Player
-		end),
-		function(_Replica)
-			return {
-				Id = _Replica.Id,
-				Name = _Replica.Name,
-				Tags = _Replica.Tags,
-				Data = if _Replica.Data then Dynamic.serialize(nil, nil, _Replica.Data:Get()) else nil,
-				Parent = if _Replica.__Parent then _Replica.__Parent.Id else nil,
-				IsParent = _Replica.__IsParent,
-				WriteLib = _Replica.WriteLib,
-			}
-		end
-	))
-end)
-
-Net.fireServerEvent.on(function(Player, Data)
-	local _Replica = Replicas[Data.Id]
-
-	if _Replica then
-		local Args = Data.Args or {}
-		local Buffer = Dynamic.deserialize(nil, nil, Args)
-		_Replica.__Fired:Fire(Player, unpack(Buffer))
-	end
-end)
-
-Players.PlayerRemoving:Connect(function(Player) 
-	local Name = Player.Name
-	if AlreadyInitialized[Name] then
-		AlreadyInitialized[Name] = nil
-	end
-end)
 
 --[=[
     @function NewReplica
@@ -517,6 +391,80 @@ end)
     @param Config {Name: string, Tags: { string }?, Data: {[any]: any}?, WriteLib: ModuleScript?, To: Types.ToOptions?, Parent: Replica]?, IsParent: boolean?}
     @return Replica
 ]=]
+local function NewReplica(Config: Types.ServerConfig): ServerReplica
+	local Parent: Types.ServerReplica? = Config.Parent
+	local WriteLib = Config.WriteLib
+	if WriteLib and not (WriteLib:IsA("ModuleScript") and WriteLib:IsDescendantOf(game.ReplicatedStorage)) then
+		Logger("Error", "WriteLib must be a ModuleScript and a descendant of ReplicatedStorage.")
+	end
+
+	Newest += 1
+	local self = setmetatable(Replica.new(Config, Newest) :: any, ServerReplica)
+	self.To = if Parent and Parent.To then Parent.To else Config.To or "All"
+	self.__Parent = Parent
+	self.__Ready = true
+
+	if WriteLib then
+		self.WriteLib = WriteLib
+		self.__WriteLib = require(WriteLib)
+	end
+	if Config.Data then
+		self.Data = self:AddCleanupMethod(Replicate(self, Config.Data), "Destroy")
+	end
+
+	Replicas[self.__Number] = self
+	Introduce(self, Audience(self.To))
+	return self
+end
+
+-- Everything the player may see, parents first.
+local function Welcome(Player: Player)
+	if Ready[Player] or Player.Parent ~= Players then
+		return
+	end
+	Ready[Player] = true
+
+	local Numbers = {}
+	for Number in Replicas do
+		table.insert(Numbers, Number)
+	end
+	table.sort(Numbers)
+
+	local Told = {}
+	local function Show(self: any)
+		if Told[self] then
+			return
+		end
+		Told[self] = true
+		if self.__Parent then
+			Show(self.__Parent)
+		end
+		if Sees(self, Player) then
+			Introduce(self, { Player })
+		end
+	end
+	for _, Number in Numbers do
+		Show(Replicas[Number])
+	end
+end
+
+Wire = Net.open(function(Player: Player, Kind: number, Number: number, Content: buffer, From: number, To: number)
+	if Kind == Net.HELLO then
+		Welcome(Player)
+	elseif Kind == Net.FIRE then
+		local self = Replicas[Number]
+		if self and Sees(self, Player) then
+			self.__Fired:Fire(Player, Net.unpack(Content, From, To))
+		end
+	end
+end)
+
+Players.PlayerRemoving:Connect(function(Player)
+	Ready[Player] = nil
+end)
+
+Wire.Open()
+
 return table.freeze({
 	NewReplica = NewReplica,
 })
