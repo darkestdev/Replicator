@@ -1,11 +1,7 @@
 --!strict
-local RunService = game:GetService("RunService")
-local HttpService = game:GetService("HttpService")
-
 local Types = require(script.Parent.Types)
-local Trove = require(script.Parent.Parent.Trove)
-local Logger = require(script.Parent.Logger)
-local Signal = require(script.Parent.Parent.Signal)
+local Trove = require(script.Parent.Parent.Trove) :: any
+local Signal = require(script.Parent.Parent.Signal) :: any
 local Parser = require(script.Parent.Parser)
 
 local Replica = {}
@@ -13,9 +9,7 @@ Replica.__index = Replica
 
 export type Replica = typeof(setmetatable({} :: Types.Replica, Replica)) & {}
 
-local function IsReplicatedTable(Value: any): boolean
-	return type(Value) == "table" and Value.__type == "ReplicatedTable"
-end
+-- Every callback below already runs in a thread of its own, which the signal gives it.
 
 local function IsLooseEqual(ChangedPath, Path)
 	for I = 1, #Path do
@@ -27,10 +21,17 @@ local function IsLooseEqual(ChangedPath, Path)
 	return true
 end
 
+-- Calls back with the arguments of a Write on the server. A list that is the only argument comes entry by entry.
 function Replica:Write(Method: string, Callback: (...any) -> nil)
-	return self.__Write:Connect(function(_Method: string, Args: { any })
-		if _Method == Method then
-			task.spawn(Callback, unpack(Args))
+	return self.__Write:Connect(function(_Method: string, ...: any)
+		if _Method ~= Method then
+			return
+		end
+		local First = ...
+		if select("#", ...) == 1 and type(First) == "table" and #First > 0 then
+			Callback(unpack(First))
+		else
+			Callback(...)
 		end
 	end)
 end
@@ -60,7 +61,7 @@ function Replica:ListenToKeyRemoved(Path: Types.ValidPath, Callback: (...any) ->
 		end
 
 		local Key = ChangedPath[#ParsedPath + 1]
-		task.spawn(Callback, Key, OldValue)
+		Callback(Key, OldValue)
 	end)
 end
 
@@ -88,7 +89,7 @@ function Replica:ListenToNewKey(Path: Types.ValidPath, Callback: (...any) -> nil
 			return
 		end
 
-		task.spawn(Callback, ChangedPath[#ParsedPath + 1], NewValue)
+		Callback(ChangedPath[#ParsedPath + 1], NewValue)
 	end)
 end
 
@@ -107,13 +108,11 @@ function Replica:ListenToChange(Path: Types.ValidPath, Callback: (...any) -> nil
 			if Key then
 				NewValue = NewValue[Key]
 
-				if Previous and Previous[Key] then
-					Previous = Previous[Key]
-				end
+				Previous = if type(Previous) == "table" then Previous[Key] else nil
 			end
 		end
 
-		task.spawn(Callback, NewValue, if SuppressOld then nil else Previous)
+		Callback(NewValue, Previous)
 	end)
 end
 
@@ -129,14 +128,17 @@ function Replica:ListenToRaw(Callback: (...any) -> nil)
 			end
 		end
 
-		task.spawn(Callback, ChangedPath, NewValue, OldValue)
+		Callback(ChangedPath, NewValue, OldValue)
 	end)
 end
 
 function Replica:ObserveChange(Path: Types.ValidPath, Callback: (...any) -> nil)
 	local ParsedPath = Parser(Path)
 
-	local _Data = if IsReplicatedTable(self.Data) then self.Data:Get() else self.Data
+	local _Data = self.Data
+	if type(_Data) == "table" and rawget(_Data, "__type") == "ReplicatedTable" then
+		_Data = _Data:Get()
+	end
 
 	for Index = 1, #ParsedPath do
 		local Key = ParsedPath[Index]
@@ -154,19 +156,29 @@ function Replica:AddCleanupMethod(Cleanup: any, CleanupMethod: (string | boolean
 	return self.__Cleaner:Add(Cleanup, CleanupMethod)
 end
 
-function Replica.new(Config: Types.Config): Replica
-	if Config.WriteLib and not Config.WriteLib:IsA("ModuleScript") then
-		return Logger("Warn", "WriteLib must be a ModuleScript.")
+-- Fires Destroying while everything is still there, then lets `Leave` take the replica off, cleans up and leaves an empty
+-- table. Does nothing the second time.
+function Replica.finish(self: any, Leave: () -> ())
+	if not self.Destroying or self.__Ending then
+		return
 	end
+	self.__Ending = true
+	self.Destroying:Fire()
+	Leave()
+	self.__Cleaner:Destroy()
+	table.clear(self)
+end
 
+-- `Number` stands for the replica in every message, and is the same on both sides.
+function Replica.new(Config: Types.Config, Number: number): Replica
 	local Cleaner = Trove.new()
 
-	local self = setmetatable({
-		Id = if RunService:IsServer() then `{Config.Name}:{HttpService:GenerateGUID(false):sub(1, 7)}` else Config.Id,
-		To = if RunService:IsServer() then Config.To else nil,
+	return setmetatable({
+		Id = `{Config.Name}:{Number}`,
 		Name = Config.Name,
 		Tags = Config.Tags,
 		Data = Config.Data,
+		__Number = Number,
 		__IsParent = Config.IsParent,
 
 		__Write = Cleaner:Construct(Signal),
@@ -175,16 +187,12 @@ function Replica.new(Config: Types.Config): Replica
 		Destroying = Cleaner:Construct(Signal),
 
 		__Cleaner = Cleaner,
-		__WriteLib = Config.WriteLib and require(Config.WriteLib) :: { [any]: any } or nil,
-	}, Replica)
+	}, Replica) :: any
+end
 
-	self.__Cleaner:Connect(self.Destroying, function()
-		if self.__Cleaner then
-			self.__Cleaner:Destroy()
-		end
-	end)
-
-	return self
+-- Whether somebody listens to changes: the old values are kept for nobody else.
+function Replica.heard(self: any): boolean
+	return self.__Change._head ~= false
 end
 
 return Replica

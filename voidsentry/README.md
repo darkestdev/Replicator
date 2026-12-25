@@ -1,5 +1,6 @@
-> **Fork note:** this is darkestdev/voidsentry, a copy of elentium/voidsentry 0.0.7 with lossless number handling in
-> the dynamic serializer (see CHANGELOG.md and NOTICE). Everything else is unchanged.
+> **Fork note:** this is darkestdev/voidsentry, a copy of elentium/voidsentry 0.0.7 with a dynamic serializer
+> that is exact, faster and smaller, and with `VoidSentry.Wire`, which sends messages between server and clients (see
+> CHANGELOG.md and NOTICE). Everything else is unchanged.
 
 # VoidSentry
 

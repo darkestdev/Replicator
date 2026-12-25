@@ -1,5 +1,5 @@
 --[[
-	VoidSentry V0.0.7
+	VoidSentry V0.0.7, changed in the darkestdev fork (see CHANGELOG.md)
 
 	Copyright 2026 IAMNOTULTRA3
 
@@ -9,10 +9,12 @@
 --!optimize 2
 
 local export_type_node = require("@self/sections/exports/type_node")
+local wire = require("@self/sections/wire")
 
 export type DynamicSerializer = {
 	serialize: (compressLevel: number?, offset: number?, ...any) -> buffer,
-	deserialize: (compressLevel: number?, offset: number?, b: buffer) -> ...any,
+	deserialize: (compressLevel: number?, offset: number?, b: buffer, finish: number?) -> ...any,
+	GetElementType: (value: any) -> string,
 }
 
 type SerializeFn<T...> = (self: StaticObject<T...>, offset: number?, T...) -> buffer
@@ -29,7 +31,11 @@ export type StaticSerializer = {
 	new: <T...>(compressionLevel: number?, T...) -> StaticObject<T...>,
 }
 
+export type Wire = wire.Wire
+export type Receiver = wire.Receiver
+
 local VoidSentry = {
+	Wire = wire,
 	Static = (require("@self/sections/static_serializer") :: any) :: StaticSerializer,
 	Dynamic = (require("@self/sections/dynamic_serializer") :: any) :: DynamicSerializer,
 	Types = {

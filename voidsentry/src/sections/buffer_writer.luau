@@ -41,6 +41,12 @@ function buffer_writer.init(start_cursor: number?): ()
 	buf = bcreate(64 + cursor)
 end
 
+-- goes on in a buffer that something else has begun
+function buffer_writer.resume(b: buffer, at: number): ()
+	buf = b
+	cursor = at
+end
+
 function buffer_writer.get_cursor(): number
 	return cursor
 end

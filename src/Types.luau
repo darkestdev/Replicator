@@ -20,7 +20,8 @@ export type Replica = {
 	Id: string,
 	Name: string,
 	Tags: { any }?,
-	__OldData: { [string | number]: any }?,
+	__Number: number,
+	__IsParent: boolean?,
 
 	WriteLib: ModuleScript?,
 	__WriteLib: { [any]: any }?,
@@ -44,19 +45,9 @@ export type ReplicaTable = {
 	Remove: (self: ReplicaTable, Key: string | number) -> nil,
 }
 
-export type RemoteEvent = {
-	fire: (Player: Player, Packet: { [any]: any }) -> nil,
-	fireAll: (Packet: { [any]: any }) -> nil,
-	fireList: (Players: { Player }, Packet: { [any]: any }) -> nil,
-}
-
 export type ServerReplica = Replica & {
 	Data: ReplicaTable,
-	__Fire: (Event: RemoteEvent, Packet: { [any]: any }) -> nil,
-	__Ready: boolean?,
-	__Changes: { [any]: any },
-	__IsParent: boolean?,
-	__ReplicateToChanged: Signal,
+	__Parent: ServerReplica?,
 
 	To: ToOptions?,
 	Parent: ServerReplica?,
@@ -75,21 +66,6 @@ export type ClientReplica = Replica & {
 	Destroy: (self: ClientReplica) -> nil,
 }
 
-export type PacketKey = {
-	Key: string,
-	IsNumber: boolean,
-}
-
-export type ChangePacket = {
-	Path: { [number]: PacketKey },
-    Value: unknown?,
-    Action: string,
-}
-
-export type Packet = {
-	Id: string,
-	Changes: { ChangePacket },
-}
 export type Config = {
 	Name: string,
 	Tags: { any }?,
@@ -103,17 +79,12 @@ export type ServerConfig = Config & {
 	Parent: ServerReplica?,
 }
 
-export type ClientConfig = Config & {
-	Id: string,
-	Parent: string?,
-}
-
 export type ServerReplicator = {
 	NewReplica: (Config: Config) -> ServerReplica?,
 }
 
 export type ClientReplicator = {
-	ListenToNewReplica: (Name: string, Callback: (Replica: ClientReplica) -> nil) -> { Disconnect: () -> nil }?,
+	ListenToNewReplica: (Name: string, Callback: (Replica: ClientReplica) -> nil) -> () -> (),
 }
 
 return {}
